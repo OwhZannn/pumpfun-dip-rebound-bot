@@ -36,6 +36,8 @@ const BUY_MAX_SLIPPAGE_BPS = 500;
 const SELL_MAX_SLIPPAGE_BPS = 2500;
 
 const TAKE_PROFIT_FRAC = 0.50;
+const GRAD_TAKE_PROFIT_FRAC = 0.85;
+const GRAD_REAL_SOL_THRESHOLD = 65.0;
 const STOP_LOSS_FRAC = -0.10;
 const TRAIL_ACTIVATE_FRAC = 0.12;
 const TRAIL_DROP_FRAC = 0.08;
@@ -136,8 +138,11 @@ await runBot({
       const peakRet = pt.peakPrice / pt.entryPrice - 1;
       const dropFromPeak = 1 - price / pt.peakPrice;
       const heldSlots = batch.slot - pt.entrySlot;
+      const curRealSol = Number(curve.real_quote_reserves) / 1e9;
+      const effectiveTp =
+        curRealSol >= GRAD_REAL_SOL_THRESHOLD ? GRAD_TAKE_PROFIT_FRAC : TAKE_PROFIT_FRAC;
 
-      const hitTp = ret >= TAKE_PROFIT_FRAC;
+      const hitTp = ret >= effectiveTp;
       const hitSl = ret <= STOP_LOSS_FRAC;
       const hitTrail = peakRet >= TRAIL_ACTIVATE_FRAC && dropFromPeak >= TRAIL_DROP_FRAC;
       const hitTime = heldSlots >= MAX_HOLD_SLOTS;
