@@ -10,6 +10,7 @@ interface MintTracker {
   buyers: Set<string>;
   peakPrice: number;
   peakRealSol: number;
+  peakSlot: number;
   troughPrice: number;
   inDip: boolean;
   entered: boolean;
@@ -24,6 +25,7 @@ interface PositionTracker {
 const MIN_PEAK_REAL_SOL = 10.0;
 const MIN_CURRENT_REAL_SOL = 5.0;
 const MIN_UNIQUE_BUYERS = 25;
+const MAX_PEAK_AGE_SLOTS = 1200;
 const DIP_MIN_FRAC = 0.20;
 const DIP_MAX_FRAC = 0.42;
 const BOUNCE_FRAC = 0.04;
@@ -33,11 +35,11 @@ const MAX_BUY_LAMPORTS = LAMPORTS_PER_SOL; // 1.0 SOL cap per position
 const BUY_MAX_SLIPPAGE_BPS = 500;
 const SELL_MAX_SLIPPAGE_BPS = 2500;
 
-const TAKE_PROFIT_FRAC = 0.35;
-const STOP_LOSS_FRAC = -0.12;
-const TRAIL_ACTIVATE_FRAC = 0.10;
+const TAKE_PROFIT_FRAC = 0.50;
+const STOP_LOSS_FRAC = -0.10;
+const TRAIL_ACTIVATE_FRAC = 0.12;
 const TRAIL_DROP_FRAC = 0.08;
-const MAX_HOLD_SLOTS = 450;
+const MAX_HOLD_SLOTS = 500;
 
 const mints = new Map<string, MintTracker>();
 const posTrack = new Map<string, PositionTracker>();
@@ -54,6 +56,7 @@ function getMint(mint: string): MintTracker {
       buyers: new Set<string>(),
       peakPrice: 0,
       peakRealSol: 0,
+      peakSlot: 0,
       troughPrice: Number.POSITIVE_INFINITY,
       inDip: false,
       entered: false,
@@ -82,21 +85,21 @@ await runBot({
     // 1. Reconcile fills: initialize position trackers for newly filled buys, clean closed ones
     for (const fill of batch.fills) {
       if (fill.side === 'buy' && fill.status === 'filled') {
+        const quote = BigInt(fill.quote_lamports);
+        const fee = BigInt(fill.fee_lamports);
+        const tokens = BigInt(fill.token_amount);
+        const netQuote = quote > fee ? quote - fee : quote;
+        const fillCurvePrice = tokens > 0n ? Number(netQuote) / Number(tokens) : 0;
         const curve = state.curves.get(fill.mint);
-        const p =
+        const curPrice =
           curve !== undefined
             ? curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves)
             : 0;
-        const holding = state.positions.get(fill.mint);
-        const impliedPrice =
-          holding !== undefined && holding.token_amount > 0n
-            ? Number(holding.cost_lamports) / Number(holding.token_amount)
-            : p;
-        const entryPrice = p > 0 ? p : impliedPrice;
+        const entryPrice = fillCurvePrice > 0 ? fillCurvePrice : curPrice;
         posTrack.set(fill.mint, {
           entryPrice,
           entrySlot: fill.slot,
-          peakPrice: entryPrice,
+          peakPrice: curPrice > entryPrice ? curPrice : entryPrice,
         });
       }
     }
@@ -152,9 +155,10 @@ await runBot({
       }
     }
 
-    // 3. Process this slot's events and check dip-rebound entries
-    const candidatesToBuy: string[] = [];
-    const seenCandidates = new Set<string>();
+    // 3. Process this slot's events and track dip-rebound candidates
+    const touchedMints: string[] = [];
+    const seenTouched = new Set<string>();
+    const sawBuyInSlot = new Set<string>();
 
     for (const e of batch.events) {
       if (e.event === 'CompleteEvent') {
@@ -164,7 +168,10 @@ await runBot({
       if (e.event !== 'TradeEvent') continue;
 
       const m = getMint(e.mint);
-      if (e.is_buy) m.buyers.add(e.user);
+      if (e.is_buy) {
+        m.buyers.add(e.user);
+        sawBuyInSlot.add(e.mint);
+      }
 
       const price = curvePrice(
         BigInt(e.virtual_quote_reserves),
@@ -174,6 +181,7 @@ await runBot({
 
       if (price > m.peakPrice) {
         m.peakPrice = price;
+        m.peakSlot = e.slot;
         m.inDip = false;
         m.troughPrice = price;
       }
@@ -189,27 +197,37 @@ await runBot({
         m.troughPrice = price;
       }
 
-      if (
-        !m.entered &&
-        m.inDip &&
-        e.is_buy &&
-        dd <= DIP_MAX_FRAC &&
-        m.buyers.size >= MIN_UNIQUE_BUYERS &&
-        realSol >= MIN_CURRENT_REAL_SOL &&
-        price >= m.troughPrice * (1 + BOUNCE_FRAC) &&
-        !seenCandidates.has(e.mint)
-      ) {
-        seenCandidates.add(e.mint);
-        candidatesToBuy.push(e.mint);
+      if (!seenTouched.has(e.mint)) {
+        seenTouched.add(e.mint);
+        touchedMints.push(e.mint);
       }
     }
 
-    // 4. Submit buys for qualifying dip-rebound candidates
-    for (const mint of candidatesToBuy) {
+    // 4. Submit buys for candidates whose post-batch state still confirms the dip rebound
+    for (const mint of touchedMints) {
       if (orders.length >= caps.max_orders_per_batch || openSlots <= 0) break;
+      if (!sawBuyInSlot.has(mint)) continue;
+
+      const m = mints.get(mint);
+      if (m === undefined || m.entered || !m.inDip) continue;
+      if (m.buyers.size < MIN_UNIQUE_BUYERS) continue;
+      if (batch.slot - m.peakSlot > MAX_PEAK_AGE_SLOTS) continue;
+
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
       if (state.positions.has(mint) || hasPendingBuy(state, mint)) continue;
+
+      const endPrice = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      const endRealSol = Number(curve.real_quote_reserves) / 1e9;
+      const endDd = m.peakPrice > 0 ? 1 - endPrice / m.peakPrice : 0;
+
+      if (
+        endRealSol < MIN_CURRENT_REAL_SOL ||
+        endDd > DIP_MAX_FRAC ||
+        endPrice < m.troughPrice * (1 + BOUNCE_FRAC)
+      ) {
+        continue;
+      }
 
       const cap = state.maxBuyLamports(mint);
       let amount = cap < MAX_BUY_LAMPORTS ? cap : MAX_BUY_LAMPORTS;
@@ -218,8 +236,7 @@ await runBot({
       }
       if (amount < MIN_BUY_LAMPORTS) continue;
 
-      const m = mints.get(mint);
-      if (m !== undefined) m.entered = true;
+      m.entered = true;
 
       orders.push({
         side: 'buy',
